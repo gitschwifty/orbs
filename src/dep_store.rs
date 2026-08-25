@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::dep::{DepEdge, EdgeType};
 use crate::id::OrbId;
@@ -49,15 +50,30 @@ impl From<std::io::Error> for DepError {
 /// Each mutation (add or remove) is appended as a full JSON line.
 /// Reading replays the log and deduplicates by (from, to, `edge_type`),
 /// keeping the latest version.
+/// Pluggable authoritative write path for a [`DepStore`].
+pub trait DepWriteSink: Send + Sync {
+    fn write_edge(&self, edge: &DepEdge) -> std::io::Result<()>;
+}
+
 #[derive(Clone)]
 pub struct DepStore {
     path: PathBuf,
+    write_sink: Option<Arc<dyn DepWriteSink>>,
 }
 
 impl DepStore {
     /// Opens or creates a JSONL dep store at the given path.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            write_sink: None,
+        }
+    }
+
+    /// Uses an authoritative writer while retaining this path for reads.
+    pub fn with_write_sink(mut self, write_sink: Arc<dyn DepWriteSink>) -> Self {
+        self.write_sink = Some(write_sink);
+        self
     }
 
     /// Returns the path to the store file.
@@ -67,6 +83,9 @@ impl DepStore {
 
     /// Appends a raw edge to the store file.
     fn append_raw(&self, edge: &DepEdge) -> Result<(), DepError> {
+        if let Some(write_sink) = &self.write_sink {
+            return write_sink.write_edge(edge).map_err(DepError::from);
+        }
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .create(true)

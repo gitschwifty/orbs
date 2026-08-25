@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::id::OrbId;
 use crate::orb::{Orb, OrbType};
@@ -9,15 +10,34 @@ use crate::task::TaskStatus;
 /// Each mutation is appended as a full JSON line. Reading replays the log
 /// and keeps the latest version of each orb (by ID). Tombstoned orbs are
 /// excluded from queries unless explicitly requested.
+/// Pluggable authoritative write path for an [`OrbStore`].
+///
+/// Reads continue to use the local JSONL projection. A caller that enables a
+/// shared state authority installs this sink so every legacy `append`/`update`
+/// call becomes a serialized authority operation instead of a direct write.
+pub trait OrbWriteSink: Send + Sync {
+    fn write_orb(&self, orb: &Orb) -> std::io::Result<()>;
+}
+
 #[derive(Clone)]
 pub struct OrbStore {
     path: PathBuf,
+    write_sink: Option<Arc<dyn OrbWriteSink>>,
 }
 
 impl OrbStore {
     /// Opens or creates a JSONL store at the given path.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            write_sink: None,
+        }
+    }
+
+    /// Uses an authoritative writer while retaining this path for reads.
+    pub fn with_write_sink(mut self, write_sink: Arc<dyn OrbWriteSink>) -> Self {
+        self.write_sink = Some(write_sink);
+        self
     }
 
     /// Returns the path to the store file.
@@ -31,6 +51,9 @@ impl OrbStore {
     ///
     /// Returns an IO error if writing fails.
     pub fn append(&self, orb: &Orb) -> std::io::Result<()> {
+        if let Some(write_sink) = &self.write_sink {
+            return write_sink.write_orb(orb);
+        }
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
