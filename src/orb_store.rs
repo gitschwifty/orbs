@@ -16,13 +16,15 @@ use crate::task::TaskStatus;
 /// shared state authority installs this sink so every legacy `append`/`update`
 /// call becomes a serialized authority operation instead of a direct write.
 pub trait OrbWriteSink: Send + Sync {
-    fn write_orb(&self, orb: &Orb) -> std::io::Result<()>;
+    fn snapshot_revision(&self) -> std::io::Result<u64>;
+    fn write_orb(&self, orb: &Orb, base_revision: Option<u64>) -> std::io::Result<u64>;
 }
 
 #[derive(Clone)]
 pub struct OrbStore {
     path: PathBuf,
     write_sink: Option<Arc<dyn OrbWriteSink>>,
+    read_revision: Arc<std::sync::Mutex<Option<u64>>>,
 }
 
 impl OrbStore {
@@ -31,6 +33,7 @@ impl OrbStore {
         Self {
             path: path.into(),
             write_sink: None,
+            read_revision: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -52,7 +55,16 @@ impl OrbStore {
     /// Returns an IO error if writing fails.
     pub fn append(&self, orb: &Orb) -> std::io::Result<()> {
         if let Some(write_sink) = &self.write_sink {
-            return write_sink.write_orb(orb);
+            let base_revision = *self
+                .read_revision
+                .lock()
+                .expect("read revision lock poisoned");
+            let revision = write_sink.write_orb(orb, base_revision)?;
+            *self
+                .read_revision
+                .lock()
+                .expect("read revision lock poisoned") = Some(revision);
+            return Ok(());
         }
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
@@ -88,6 +100,15 @@ impl OrbStore {
         use std::collections::HashMap;
         use std::io::BufRead;
 
+        if let Some(write_sink) = &self.write_sink {
+            // Capture before reading. A later writer then makes this expected
+            // revision stale, producing an explicit conflict instead of a
+            // lost full-record update.
+            *self
+                .read_revision
+                .lock()
+                .expect("read revision lock poisoned") = Some(write_sink.snapshot_revision()?);
+        }
         if !self.path.exists() {
             return Ok(vec![]);
         }

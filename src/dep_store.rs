@@ -52,13 +52,15 @@ impl From<std::io::Error> for DepError {
 /// keeping the latest version.
 /// Pluggable authoritative write path for a [`DepStore`].
 pub trait DepWriteSink: Send + Sync {
-    fn write_edge(&self, edge: &DepEdge) -> std::io::Result<()>;
+    fn snapshot_revision(&self) -> std::io::Result<u64>;
+    fn write_edge(&self, edge: &DepEdge, base_revision: Option<u64>) -> std::io::Result<u64>;
 }
 
 #[derive(Clone)]
 pub struct DepStore {
     path: PathBuf,
     write_sink: Option<Arc<dyn DepWriteSink>>,
+    read_revision: Arc<std::sync::Mutex<Option<u64>>>,
 }
 
 impl DepStore {
@@ -67,6 +69,7 @@ impl DepStore {
         Self {
             path: path.into(),
             write_sink: None,
+            read_revision: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -84,7 +87,18 @@ impl DepStore {
     /// Appends a raw edge to the store file.
     fn append_raw(&self, edge: &DepEdge) -> Result<(), DepError> {
         if let Some(write_sink) = &self.write_sink {
-            return write_sink.write_edge(edge).map_err(DepError::from);
+            let base_revision = *self
+                .read_revision
+                .lock()
+                .expect("read revision lock poisoned");
+            let revision = write_sink
+                .write_edge(edge, base_revision)
+                .map_err(DepError::from)?;
+            *self
+                .read_revision
+                .lock()
+                .expect("read revision lock poisoned") = Some(revision);
+            return Ok(());
         }
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
@@ -177,6 +191,12 @@ impl DepStore {
     pub fn all_edges(&self) -> Result<Vec<DepEdge>, DepError> {
         use std::io::BufRead;
 
+        if let Some(write_sink) = &self.write_sink {
+            *self
+                .read_revision
+                .lock()
+                .expect("read revision lock poisoned") = Some(write_sink.snapshot_revision()?);
+        }
         if !self.path.exists() {
             return Ok(vec![]);
         }
