@@ -27,6 +27,25 @@ and local storage primitives.
 - Tree reconstruction for parent/child work breakdowns
 - Pipeline directories with snapshots, compaction, and recovery helpers
 
+## Sprint planning
+
+`orbs::planning::PlanningBoard` groups work across stores. An `ItemKey`
+contains the source store name and orb ID. The optional `project` label
+can change without moving the orb or changing its identity. The board
+also tracks manual rank, human assignee, story points and authorization.
+
+Use `PlanningBoard::apply(change, at)` with a `PlanningChange` and a UTC
+timestamp. The caller verifies the source orb exists and persists accepted
+changes with their original timestamps. Sprints have optional goals and
+dates and progress from planned to active to completed. Scheduling an item
+again closes its previous membership and preserves that history. Use
+`Unassign` to return it to the backlog.
+
+New board items start held unless explicitly authorized. Starting a sprint
+or changing an assignee never grants execution. Untracked orbs retain their
+existing eligibility. Applications can check `execution_allowed` alongside
+their own lifecycle and dependency rules.
+
 ## CLI
 
 The crate also ships a small `orbs` CLI for direct local store operations. It

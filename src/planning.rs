@@ -1,0 +1,452 @@
+//! Shared sprint planning. The caller resolves store and orb references
+//! against its own stores before applying an item change.
+
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::id::OrbId;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ItemKey {
+    /// Stable source namespace, independent of editable project labels.
+    pub store: String,
+    pub orb_id: OrbId,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanningBoard {
+    pub sprints: Vec<Sprint>,
+    pub items: Vec<PlanningItem>,
+    pub memberships: Vec<Membership>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SprintStatus {
+    Planned,
+    Active,
+    Completed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sprint {
+    pub id: String,
+    pub name: String,
+    pub goal: Option<String>,
+    pub start: Option<NaiveDate>,
+    pub end: Option<NaiveDate>,
+    pub status: SprintStatus,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanningItem {
+    pub key: ItemKey,
+    pub project: Option<String>,
+    pub rank: Option<i64>,
+    pub assignee: Option<String>,
+    pub points: Option<u32>,
+    #[serde(default)]
+    pub authorized: bool,
+}
+
+/// Completion retains the final roster. Moving or unassigning closes the
+/// membership, leaving the previous interval available for reporting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Membership {
+    pub key: ItemKey,
+    pub sprint_id: String,
+    pub joined_at: DateTime<Utc>,
+    pub left_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PlanningChange {
+    CreateSprint {
+        id: String,
+        name: String,
+        goal: Option<String>,
+        start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+    },
+    /// Replaces the editable fields, clearing omitted optional values.
+    EditSprint {
+        id: String,
+        name: String,
+        goal: Option<String>,
+        start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+    },
+    StartSprint {
+        id: String,
+    },
+    CompleteSprint {
+        id: String,
+    },
+    /// Also moves an item between sprints, including from a completed one.
+    Schedule {
+        key: ItemKey,
+        sprint_id: String,
+    },
+    Unassign {
+        key: ItemKey,
+    },
+    /// Replaces planning fields without affecting identity or authorization.
+    SetMetadata {
+        key: ItemKey,
+        project: Option<String>,
+        rank: Option<i64>,
+        assignee: Option<String>,
+        points: Option<u32>,
+    },
+    Authorize {
+        key: ItemKey,
+    },
+    Hold {
+        key: ItemKey,
+    },
+}
+
+impl PlanningChange {
+    pub fn item_key(&self) -> Option<&ItemKey> {
+        match self {
+            Self::Schedule { key, .. }
+            | Self::Unassign { key }
+            | Self::SetMetadata { key, .. }
+            | Self::Authorize { key }
+            | Self::Hold { key } => Some(key),
+            Self::CreateSprint { .. }
+            | Self::EditSprint { .. }
+            | Self::StartSprint { .. }
+            | Self::CompleteSprint { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PlanningError {
+    #[error("sprint already exists: {0}")]
+    DuplicateSprint(String),
+    #[error("unknown sprint: {0}")]
+    UnknownSprint(String),
+    #[error("invalid planning change: {0}")]
+    Invalid(&'static str),
+}
+
+fn validate_sprint(
+    id: &str,
+    name: &str,
+    start: Option<NaiveDate>,
+    end: Option<NaiveDate>,
+) -> Result<(), PlanningError> {
+    if id.trim().is_empty() || name.trim().is_empty() {
+        return Err(PlanningError::Invalid("sprint id and name are required"));
+    }
+    if start.zip(end).is_some_and(|(a, b)| a > b) {
+        return Err(PlanningError::Invalid("sprint ends before it starts"));
+    }
+    Ok(())
+}
+
+impl PlanningBoard {
+    /// Existing orbs outside the planning board retain their usual eligibility.
+    pub fn execution_allowed(&self, store: &str, orb_id: &OrbId) -> bool {
+        self.items
+            .iter()
+            .find(|item| item.key.store == store && &item.key.orb_id == orb_id)
+            .is_none_or(|item| item.authorized)
+    }
+
+    fn item_mut(&mut self, key: ItemKey) -> &mut PlanningItem {
+        if let Some(i) = self.items.iter().position(|item| item.key == key) {
+            return &mut self.items[i];
+        }
+        let i = self.items.len();
+        self.items.push(PlanningItem {
+            key,
+            project: None,
+            rank: None,
+            assignee: None,
+            points: None,
+            authorized: false,
+        });
+        &mut self.items[i]
+    }
+
+    fn sprint_mut(&mut self, id: &str) -> Result<&mut Sprint, PlanningError> {
+        self.sprints
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| PlanningError::UnknownSprint(id.into()))
+    }
+
+    /// Apply one change using the authority's timestamp for history.
+    ///
+    /// # Errors
+    /// Rejects invalid data, unknown sprints and illegal transitions without
+    /// modifying the board.
+    pub fn apply(
+        &mut self,
+        change: PlanningChange,
+        at: DateTime<Utc>,
+    ) -> Result<(), PlanningError> {
+        use PlanningChange::{
+            Authorize, CompleteSprint, CreateSprint, EditSprint, Hold, Schedule, SetMetadata,
+            StartSprint, Unassign,
+        };
+        use PlanningError::Invalid;
+
+        if let Some(key) = change.item_key() {
+            if key.store.trim().is_empty() || key.orb_id.as_str().trim().is_empty() {
+                return Err(Invalid("store and orb id are required"));
+            }
+        }
+        match change {
+            CreateSprint {
+                id,
+                name,
+                goal,
+                start,
+                end,
+            } => {
+                validate_sprint(&id, &name, start, end)?;
+                if self.sprints.iter().any(|s| s.id == id) {
+                    return Err(PlanningError::DuplicateSprint(id));
+                }
+                self.sprints.push(Sprint {
+                    id,
+                    name,
+                    goal,
+                    start,
+                    end,
+                    status: SprintStatus::Planned,
+                    started_at: None,
+                    completed_at: None,
+                });
+            }
+            EditSprint {
+                id,
+                name,
+                goal,
+                start,
+                end,
+            } => {
+                validate_sprint(&id, &name, start, end)?;
+                let sprint = self.sprint_mut(&id)?;
+                if sprint.status == SprintStatus::Completed {
+                    return Err(Invalid("cannot edit a completed sprint"));
+                }
+                sprint.name = name;
+                sprint.goal = goal;
+                sprint.start = start;
+                sprint.end = end;
+            }
+            StartSprint { id } => {
+                let sprint = self.sprint_mut(&id)?;
+                if sprint.status != SprintStatus::Planned {
+                    return Err(Invalid("only planned sprints can start"));
+                }
+                sprint.status = SprintStatus::Active;
+                sprint.started_at = Some(at);
+            }
+            CompleteSprint { id } => {
+                let sprint = self.sprint_mut(&id)?;
+                if sprint.status != SprintStatus::Active {
+                    return Err(Invalid("only active sprints can complete"));
+                }
+                if sprint.started_at.is_some_and(|start| at < start) {
+                    return Err(Invalid("completion predates sprint start"));
+                }
+                sprint.status = SprintStatus::Completed;
+                sprint.completed_at = Some(at);
+            }
+            Schedule { key, sprint_id } => self.assign(key, Some(sprint_id), at)?,
+            Unassign { key } => self.assign(key, None, at)?,
+            SetMetadata {
+                key,
+                project,
+                rank,
+                assignee,
+                points,
+            } => {
+                if project.as_ref().is_some_and(|name| name.trim().is_empty()) {
+                    return Err(Invalid("project label cannot be blank"));
+                }
+                if assignee.as_ref().is_some_and(|name| name.trim().is_empty()) {
+                    return Err(Invalid("assignee cannot be blank"));
+                }
+                let item = self.item_mut(key);
+                item.project = project;
+                item.rank = rank;
+                item.assignee = assignee;
+                item.points = points;
+            }
+            Authorize { key } => self.item_mut(key).authorized = true,
+            Hold { key } => self.item_mut(key).authorized = false,
+        }
+        Ok(())
+    }
+
+    fn assign(
+        &mut self,
+        key: ItemKey,
+        target: Option<String>,
+        at: DateTime<Utc>,
+    ) -> Result<(), PlanningError> {
+        if let Some(id) = &target {
+            if self.sprint_mut(id)?.status == SprintStatus::Completed {
+                return Err(PlanningError::Invalid(
+                    "cannot schedule into a completed sprint",
+                ));
+            }
+        }
+        let last = self.memberships.iter_mut().rev().find(|m| m.key == key);
+        if let Some(previous) = last {
+            if at < previous.left_at.unwrap_or(previous.joined_at) {
+                return Err(PlanningError::Invalid("change predates membership history"));
+            }
+            if previous.left_at.is_none() {
+                if target.as_ref() == Some(&previous.sprint_id) {
+                    return Ok(());
+                }
+                previous.left_at = Some(at);
+                if target.is_none() {
+                    return Ok(());
+                }
+            }
+        }
+        let sprint_id = target.ok_or(PlanningError::Invalid("item is not scheduled"))?;
+        self.item_mut(key.clone());
+        self.memberships.push(Membership {
+            key,
+            sprint_id,
+            joined_at: at,
+            left_at: None,
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use PlanningChange::*;
+
+    fn key() -> ItemKey {
+        ItemKey {
+            store: "alpha".into(),
+            orb_id: OrbId::from_raw("orb-abc"),
+        }
+    }
+
+    fn create(id: &str) -> PlanningChange {
+        CreateSprint {
+            id: id.into(),
+            name: format!("Sprint {id}"),
+            goal: None,
+            start: Some("2026-01-01".parse().unwrap()),
+            end: Some("2026-01-14".parse().unwrap()),
+        }
+    }
+
+    fn schedule(id: &str) -> PlanningChange {
+        Schedule {
+            key: key(),
+            sprint_id: id.into(),
+        }
+    }
+
+    #[test]
+    fn rollover_and_unassignment_preserve_history_and_hold() {
+        let mut board = PlanningBoard::default();
+        let at = Utc::now();
+        let later = at + chrono::Duration::days(14);
+        assert!(board.execution_allowed("alpha", &key().orb_id));
+        for change in [
+            create("1"),
+            create("2"),
+            schedule("1"),
+            StartSprint { id: "1".into() },
+        ] {
+            board.apply(change, at).unwrap();
+        }
+        assert!(!board.execution_allowed("alpha", &key().orb_id));
+        assert!(board.execution_allowed("beta", &key().orb_id));
+        board
+            .apply(CompleteSprint { id: "1".into() }, later)
+            .unwrap();
+        board.apply(schedule("2"), later).unwrap();
+        assert_eq!(board.memberships.len(), 2);
+        assert_eq!(board.memberships[0].sprint_id, "1");
+        assert_eq!(board.memberships[0].joined_at, at);
+        assert_eq!(board.memberships[0].left_at, Some(later));
+        assert_eq!(board.memberships[1].left_at, None);
+        board.apply(Unassign { key: key() }, later).unwrap();
+        assert_eq!(board.memberships[1].left_at, Some(later));
+        assert!(!board.execution_allowed("alpha", &key().orb_id));
+        let json = serde_json::to_string(&board).unwrap();
+        assert_eq!(serde_json::from_str::<PlanningBoard>(&json).unwrap(), board);
+    }
+
+    #[test]
+    fn only_explicit_decisions_change_authorization() {
+        let mut board = PlanningBoard::default();
+        let at = Utc::now();
+        let metadata = SetMetadata {
+            key: key(),
+            project: Some("beta".into()),
+            rank: Some(7),
+            assignee: Some("Pat".into()),
+            points: Some(3),
+        };
+        board.apply(metadata.clone(), at).unwrap();
+        assert!(!board.execution_allowed("alpha", &key().orb_id));
+        board.apply(Authorize { key: key() }, at).unwrap();
+        for change in [create("a"), schedule("a"), metadata] {
+            board.apply(change, at).unwrap();
+            assert!(board.execution_allowed("alpha", &key().orb_id));
+        }
+        board.apply(Hold { key: key() }, at).unwrap();
+        assert!(!board.execution_allowed("alpha", &key().orb_id));
+        assert_eq!(board.items.len(), 1);
+        assert_eq!(board.items[0].project.as_deref(), Some("beta"));
+        assert_eq!(board.items[0].assignee.as_deref(), Some("Pat"));
+    }
+
+    #[test]
+    fn invalid_changes_leave_board_intact() {
+        let mut board = PlanningBoard::default();
+        let at = Utc::now();
+        board.apply(create("a"), at).unwrap();
+        for change in [
+            create("a"),
+            CompleteSprint { id: "a".into() },
+            schedule("missing"),
+            Unassign { key: key() },
+            EditSprint {
+                id: "a".into(),
+                name: "Bad range".into(),
+                goal: None,
+                start: Some("2026-02-01".parse().unwrap()),
+                end: Some("2026-01-31".parse().unwrap()),
+            },
+        ] {
+            let before = board.clone();
+            assert!(board.apply(change, at).is_err());
+            assert_eq!(board, before);
+        }
+        for change in [
+            StartSprint { id: "a".into() },
+            CompleteSprint { id: "a".into() },
+            create("b"),
+            schedule("b"),
+        ] {
+            board.apply(change, at).unwrap();
+        }
+        let before = board.clone();
+        assert!(board.apply(schedule("a"), at).is_err());
+        assert_eq!(board, before);
+    }
+}
