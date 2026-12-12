@@ -1,8 +1,9 @@
-//! Synchronous board access for consumers of the Orboros supervisor.
+//! Synchronous access to the local Orbs service.
 
 use std::collections::BTreeMap;
 
 pub use orbs;
+pub mod wire;
 use orbs::id::OrbId;
 use orbs::planning::{ItemKey, PlanningBoard, PlanningChange};
 use orbs::task::TaskStatus;
@@ -12,7 +13,7 @@ use uuid::Uuid;
 #[cfg(unix)]
 mod local;
 #[cfg(unix)]
-pub use local::LocalClient;
+pub use local::{socket_path, store_dir, LocalClient};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {

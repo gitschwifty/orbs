@@ -3,11 +3,14 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::time::Duration;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use orbs::planning::{ItemKey, PlanningChange};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{BoardClient, CachedSnapshot, ClientError, Snapshot};
@@ -16,6 +19,54 @@ pub(super) const MAX_FRAME: usize = 16 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const CACHE_FILE: &str = "board.json";
 const MAX_CACHE: usize = MAX_FRAME + 64 * 1024;
+
+#[must_use]
+pub fn socket_path(home: &Path) -> PathBuf {
+    home.join(".orbs/server.sock")
+}
+
+#[must_use]
+pub fn store_dir(home: &Path, name: &str) -> PathBuf {
+    let readable: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let hash = format!("{:x}", Sha256::digest(name.as_bytes()));
+    home.join(".orbs/stores")
+        .join(format!("{readable}-{}", &hash[..12]))
+}
+
+fn launch_server(home: &Path) -> std::io::Result<()> {
+    let binary = std::env::current_exe()
+        .ok()
+        .map(|path| path.with_file_name("orbs-server"))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PathBuf::from("orbs-server"));
+    let mut child = Command::new(&binary)
+        .arg("--home")
+        .arg(home)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            std::io::Error::new(
+                error.kind(),
+                format!("launch {}: {error}", binary.display()),
+            )
+        })?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 struct CacheEntry<T> {
@@ -43,6 +94,9 @@ fn private_metadata(path: &std::path::Path, directory: bool) -> Result<fs::Metad
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Request<'a> {
+    EnsureStore {
+        name: &'a str,
+    },
     ReadBoardV1,
     ReadBoardIfChangedV1 {
         revision: u64,
@@ -66,6 +120,7 @@ enum Request<'a> {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Response {
+    StoreReady,
     BoardV1(Snapshot),
     BoardUnchangedV1,
     BacklogCreatedV1 { operation_id: Uuid, key: ItemKey },
@@ -96,6 +151,7 @@ struct Event {
 #[derive(Clone, Debug)]
 pub struct LocalClient {
     socket: PathBuf,
+    home: Option<PathBuf>,
     cache: Option<PathBuf>,
 }
 
@@ -104,7 +160,58 @@ impl LocalClient {
     pub fn new(socket: PathBuf) -> Self {
         Self {
             socket,
+            home: None,
             cache: None,
+        }
+    }
+
+    /// Start the per-user server on demand before sending a request.
+    #[must_use]
+    pub fn managed(home: &Path) -> Self {
+        Self {
+            home: Some(home.to_owned()),
+            ..Self::new(socket_path(home))
+        }
+    }
+
+    #[must_use]
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    fn connect_with(
+        &self,
+        launch: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<UnixStream> {
+        let Some(home) = &self.home else {
+            return UnixStream::connect(&self.socket);
+        };
+        let unavailable = |error: &std::io::Error| {
+            matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            )
+        };
+        match UnixStream::connect(&self.socket) {
+            Err(error) if unavailable(&error) => launch(home)?,
+            result => return result,
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            match UnixStream::connect(&self.socket) {
+                Err(error) if unavailable(&error) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Ask the server to provision or attach an existing named store.
+    pub fn ensure_store(&self, name: &str) -> Result<(), ClientError> {
+        match self.request(&Request::EnsureStore { name })? {
+            Response::StoreReady => Ok(()),
+            _ => Err(ClientError::Protocol("expected store_ready")),
         }
     }
 
@@ -188,10 +295,17 @@ impl LocalClient {
         }))
     }
 
-    fn request(&self, request: &Request<'_>) -> Result<Response, ClientError> {
+    /// Exchange one JSON line. The caller's response type handles server rejections.
+    pub fn exchange<T: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        request: &T,
+    ) -> Result<R, ClientError> {
         let mut bytes = serde_json::to_vec(request)?;
         bytes.push(b'\n');
-        let mut stream = UnixStream::connect(&self.socket)?;
+        if bytes.len() > MAX_FRAME {
+            return Err(ClientError::Protocol("request exceeds 16 MiB"));
+        }
+        let mut stream = self.connect_with(launch_server)?;
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
         stream.write_all(&bytes)?;
@@ -206,7 +320,11 @@ impl LocalClient {
         if !frame.ends_with(b"\n") {
             return Err(ClientError::Protocol("incomplete response"));
         }
-        match serde_json::from_slice(&frame)? {
+        Ok(serde_json::from_slice(&frame)?)
+    }
+
+    fn request(&self, request: &Request<'_>) -> Result<Response, ClientError> {
+        match self.exchange(request)? {
             Response::Rejected { code, detail } => Err(match code.as_str() {
                 "invalid_request" if matches!(request, Request::ReadBoardV1) => {
                     ClientError::Protocol("the supervisor rejected read_board_v1. Use a version with board snapshot support")
@@ -317,5 +435,77 @@ impl BoardClient for LocalClient {
             return Err(ClientError::Protocol("mismatched planning receipt"));
         }
         Ok(receipt.revision)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn managed_paths_match_project_state_keys() {
+        let home = Path::new("/tmp/home");
+        assert_eq!(socket_path(home), home.join(".orbs/server.sock"));
+        assert_eq!(
+            store_dir(home, "feature/a b"),
+            home.join(".orbs/stores/feature_a_b-13250f2ab119")
+        );
+    }
+
+    #[test]
+    fn only_managed_clients_launch_for_missing_or_refused_sockets() {
+        let home = tempfile::tempdir().unwrap();
+        let socket = socket_path(home.path());
+        fs::create_dir(socket.parent().unwrap()).unwrap();
+        for refused in [false, true] {
+            if refused {
+                drop(UnixListener::bind(&socket).unwrap());
+            }
+            assert!(LocalClient::new(socket.clone())
+                .connect_with(|_| panic!("explicit socket launched"))
+                .is_err());
+            let mut listener = None;
+            LocalClient::managed(home.path())
+                .connect_with(|path| {
+                    assert_eq!(path, home.path());
+                    if refused {
+                        fs::rename(&socket, path.join("stale")).unwrap();
+                    }
+                    listener = Some(UnixListener::bind(&socket)?);
+                    Ok(())
+                })
+                .unwrap();
+            assert!(listener.is_some());
+            if !refused {
+                fs::rename(&socket, home.path().join("first")).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_store_requires_ready_reply() {
+        let home = tempfile::tempdir().unwrap();
+        fs::create_dir(home.path().join(".orbs")).unwrap();
+        let listener = UnixListener::bind(socket_path(home.path())).unwrap();
+        let server = std::thread::spawn(move || {
+            for reply in ["store_ready", "board_unchanged_v1"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                    serde_json::json!({"type":"ensure_store", "name":"feature/a b"})
+                );
+                writeln!(stream, "{}", serde_json::json!({"type":reply})).unwrap();
+            }
+        });
+        let client = LocalClient::managed(home.path());
+        client.ensure_store("feature/a b").unwrap();
+        assert!(matches!(
+            client.ensure_store("feature/a b"),
+            Err(ClientError::Protocol(_))
+        ));
+        server.join().unwrap();
     }
 }
