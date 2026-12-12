@@ -346,8 +346,11 @@ impl BoardView {
                         self.source.clone()
                     })
                     .child(
-                        small(format!("·  {} stores", board.data.stores.len()))
-                            .text_color(rgb(0xc0c2d6)),
+                        small(match board.data.stores.len() {
+                            1 => "·  1 store".to_owned(),
+                            n => format!("·  {n} stores"),
+                        })
+                        .text_color(rgb(0xc0c2d6)),
                     ),
             )
     }
@@ -386,7 +389,14 @@ impl BoardView {
         if let Some(points) = item.and_then(|i| i.points) {
             footer = footer.child(small(format!("{points} pt")).font_weight(FontWeight::MEDIUM));
         }
-        let identity = format!("{} / {}", key.store, key.orb_id);
+        // Keep the full key in the inspector and use a short UUID on cards.
+        let id = key.orb_id.as_str();
+        let identity = match id.strip_prefix("orb-") {
+            Some(token) if token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                format!("{} / orb-{}…", key.store, &token[..8])
+            }
+            _ => format!("{} / {}", key.store, id),
+        };
         let selected = self.selected.as_ref() == Some(&key);
         let mut tile = action(format!("issue-{index}"), cx, move |v, _| {
             v.select(Some(key.clone()))
@@ -687,7 +697,7 @@ impl Render for BoardView {
                     .child("The board is unavailable.")
                     .child(small(self.notice.clone().unwrap_or_default()))
                     .child(small(
-                        "Check the connection and the supervisor version, then retry.",
+                        "Check the connection and the Orbs server version, then retry.",
                     ))
                     .child(button("retry", "Try again", cx, |v, cx| v.refresh(cx)));
             }
@@ -861,7 +871,7 @@ impl Render for BoardView {
         }
         if indices.is_empty() {
             let hint = if board.data.stores.is_empty() {
-                "No stores are attached. Attach a store in the supervisor, then refresh."
+                "No stores are attached. Register a store with the Orbs server, then refresh."
             } else if !self.search.read(cx).text().is_empty() {
                 "No matches. Try a shorter search or reset the filters."
             } else if self.project.is_some() {
