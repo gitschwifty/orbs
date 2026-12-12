@@ -41,10 +41,19 @@ dates and progress from planned to active to completed. Scheduling an item
 again closes its previous membership and preserves that history. Use
 `Unassign` to return it to the backlog.
 
-New board items start held unless explicitly authorized. Starting a sprint
-or changing an assignee never grants execution. Untracked orbs retain their
-existing eligibility. Applications can check `execution_allowed` alongside
-their own lifecycle and dependency rules.
+Each space has its own backlog and one active sprint at a time. Use
+`CreateSpace` for another planning cycle. Existing work belongs to `default`.
+`MoveToBacklog` and `Schedule` can transfer work across spaces while keeping
+its store, ID, project label and previous memberships. Sprint IDs are global.
+`StartNextSprint` selects the earliest planned start date in its space, preserving
+creation order for ties and putting undated sprints last. Dates alone never
+start a sprint. Closing a sprint stops new admissions.
+
+Use `eligible_ids` for the store's parent graph. Children inherit active
+membership unless explicitly moved to the backlog or scheduled elsewhere.
+Manual holds block entire subtrees. `Authorize` clears only the manual hold.
+Use `execution_allowed` for a single root. Lifecycle and dependency rules
+still apply.
 
 ## CLI
 

@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -162,12 +164,36 @@ pub struct ExecutionMeta {
     pub retries: u32,
 }
 
+/// Local write precondition. Clones start at the same cursor but advance
+/// independently. New and deserialized records default to create-only.
+#[derive(Debug, Default)]
+pub(crate) struct Snapshot(AtomicU64);
+
+impl Snapshot {
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn advance(&self, revision: u64) {
+        self.0.fetch_max(revision, Ordering::Relaxed);
+    }
+}
+
+impl Clone for Snapshot {
+    fn clone(&self) -> Self {
+        Self(AtomicU64::new(self.get()))
+    }
+}
+
 /// The core Orb struct — replaces the former `Task`.
 ///
 /// All new fields default to `None`/empty so existing Task JSONL
 /// can be deserialized as Orb without breaking.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Orb {
+    #[serde(skip)]
+    pub(crate) snapshot: Snapshot,
+
     // ── Identity ──────────────────────────────────────────────
     /// Content-addressed ID (e.g. "orb-k4f" or "orb-k4f.1").
     pub id: OrbId,
@@ -191,6 +217,10 @@ pub struct Orb {
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
+
+    /// Initial backlog placement. Later moves live in the planning journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_space: Option<String>,
 
     // ── Type & lifecycle ─────────────────────────────────────
     #[serde(default = "default_orb_type")]
@@ -327,6 +357,7 @@ impl Orb {
         );
 
         Self {
+            snapshot: Snapshot::default(),
             id,
             content_hash: None,
             title,
@@ -335,6 +366,7 @@ impl Orb {
             acceptance_criteria: None,
             scope: vec![],
             labels: vec![],
+            initial_space: None,
             orb_type: OrbType::Task,
             status: Some(OrbStatus::Pending),
             phase: None,

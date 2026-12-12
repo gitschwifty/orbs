@@ -24,7 +24,6 @@ pub trait OrbWriteSink: Send + Sync {
 pub struct OrbStore {
     path: PathBuf,
     write_sink: Option<Arc<dyn OrbWriteSink>>,
-    read_revision: Arc<std::sync::Mutex<Option<u64>>>,
 }
 
 impl OrbStore {
@@ -33,7 +32,6 @@ impl OrbStore {
         Self {
             path: path.into(),
             write_sink: None,
-            read_revision: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -55,15 +53,8 @@ impl OrbStore {
     /// Returns an IO error if writing fails.
     pub fn append(&self, orb: &Orb) -> std::io::Result<()> {
         if let Some(write_sink) = &self.write_sink {
-            let base_revision = *self
-                .read_revision
-                .lock()
-                .expect("read revision lock poisoned");
-            let revision = write_sink.write_orb(orb, base_revision)?;
-            *self
-                .read_revision
-                .lock()
-                .expect("read revision lock poisoned") = Some(revision);
+            let revision = write_sink.write_orb(orb, Some(orb.snapshot.get()))?;
+            orb.snapshot.advance(revision);
             return Ok(());
         }
         use std::io::Write;
@@ -100,15 +91,13 @@ impl OrbStore {
         use std::collections::HashMap;
         use std::io::BufRead;
 
-        if let Some(write_sink) = &self.write_sink {
-            // Capture before reading. A later writer then makes this expected
-            // revision stale, producing an explicit conflict instead of a
-            // lost full-record update.
-            *self
-                .read_revision
-                .lock()
-                .expect("read revision lock poisoned") = Some(write_sink.snapshot_revision()?);
-        }
+        // Capture before opening the projection so a racing write can only
+        // cause a conservative conflict, never authorize stale data.
+        let snapshot = self
+            .write_sink
+            .as_ref()
+            .map(|sink| sink.snapshot_revision())
+            .transpose()?;
         if !self.path.exists() {
             return Ok(vec![]);
         }
@@ -128,6 +117,11 @@ impl OrbStore {
         }
 
         let mut result: Vec<Orb> = orbs.into_values().collect();
+        if let Some(revision) = snapshot {
+            for orb in &result {
+                orb.snapshot.advance(revision);
+            }
+        }
         result.sort_by_key(|orb| orb.created_at);
         Ok(result)
     }
@@ -211,6 +205,44 @@ impl OrbStore {
 mod tests {
     use super::*;
     use crate::orb::OrbStatus;
+
+    #[test]
+    fn unrelated_reads_and_clone_writes_preserve_each_orbs_snapshot() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct Sink(AtomicU64);
+
+        impl OrbWriteSink for Sink {
+            fn snapshot_revision(&self) -> std::io::Result<u64> {
+                Ok(self.0.load(Ordering::Relaxed))
+            }
+
+            fn write_orb(&self, _: &Orb, base: Option<u64>) -> std::io::Result<u64> {
+                if base != Some(self.snapshot_revision()?) {
+                    return Err(std::io::Error::other("stale snapshot"));
+                }
+                Ok(self.0.fetch_add(1, Ordering::Relaxed) + 1)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = OrbStore::new(dir.path().join("orbs.jsonl"));
+        let fresh = Orb::new("First", "");
+        store.append(&fresh).unwrap();
+        let store = store.with_write_sink(Arc::new(Sink(AtomicU64::new(1))));
+        let original = store.load_by_id(&fresh.id).unwrap().unwrap();
+        let copy = original.clone();
+        store.update(&copy).unwrap();
+        store.clone().load_all().unwrap();
+        assert!(store.update(&original).is_err());
+        assert!(store.update(&original).is_err());
+        assert!(store.append(&fresh).is_err());
+        store.update(&copy).unwrap();
+        assert_eq!(
+            serde_json::to_value(&copy).unwrap(),
+            serde_json::to_value(&fresh).unwrap()
+        );
+    }
 
     #[test]
     fn create_and_load_orbs() {

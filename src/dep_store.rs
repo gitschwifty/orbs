@@ -60,7 +60,6 @@ pub trait DepWriteSink: Send + Sync {
 pub struct DepStore {
     path: PathBuf,
     write_sink: Option<Arc<dyn DepWriteSink>>,
-    read_revision: Arc<std::sync::Mutex<Option<u64>>>,
 }
 
 impl DepStore {
@@ -69,7 +68,6 @@ impl DepStore {
         Self {
             path: path.into(),
             write_sink: None,
-            read_revision: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -84,20 +82,18 @@ impl DepStore {
         &self.path
     }
 
-    /// Appends a raw edge to the store file.
-    fn append_raw(&self, edge: &DepEdge) -> Result<(), DepError> {
+    fn snapshot_revision(&self) -> Result<Option<u64>, DepError> {
+        Ok(self
+            .write_sink
+            .as_ref()
+            .map(|sink| sink.snapshot_revision())
+            .transpose()?)
+    }
+
+    /// Appends using the cursor captured before this operation's graph checks.
+    fn append_raw(&self, edge: &DepEdge, base_revision: Option<u64>) -> Result<(), DepError> {
         if let Some(write_sink) = &self.write_sink {
-            let base_revision = *self
-                .read_revision
-                .lock()
-                .expect("read revision lock poisoned");
-            let revision = write_sink
-                .write_edge(edge, base_revision)
-                .map_err(DepError::from)?;
-            *self
-                .read_revision
-                .lock()
-                .expect("read revision lock poisoned") = Some(revision);
+            write_sink.write_edge(edge, base_revision)?;
             return Ok(());
         }
         use std::io::Write;
@@ -122,11 +118,12 @@ impl DepStore {
     /// Returns `DepError::CycleDetected` on cycle, or `DepError::Io` on write failure.
     #[allow(clippy::needless_pass_by_value)]
     pub fn add_edge(&self, edge: DepEdge) -> Result<(), DepError> {
+        let snapshot = self.snapshot_revision()?;
         if edge.edge_type.is_blocking() {
             let existing = self.all_edges()?;
             detect_cycle_with_new_edge(&existing, &edge)?;
         }
-        self.append_raw(&edge)
+        self.append_raw(&edge, snapshot)
     }
 
     /// Removes an edge by marking it as removed (soft delete).
@@ -142,6 +139,7 @@ impl DepStore {
         to: &OrbId,
         edge_type: EdgeType,
     ) -> Result<bool, DepError> {
+        let snapshot = self.snapshot_revision()?;
         let edges = self.all_edges()?;
         let found = edges
             .iter()
@@ -150,7 +148,7 @@ impl DepStore {
         if let Some(edge) = found {
             let mut removed = edge.clone();
             removed.remove();
-            self.append_raw(&removed)?;
+            self.append_raw(&removed, snapshot)?;
             Ok(true)
         } else {
             Ok(false)
@@ -191,12 +189,6 @@ impl DepStore {
     pub fn all_edges(&self) -> Result<Vec<DepEdge>, DepError> {
         use std::io::BufRead;
 
-        if let Some(write_sink) = &self.write_sink {
-            *self
-                .read_revision
-                .lock()
-                .expect("read revision lock poisoned") = Some(write_sink.snapshot_revision()?);
-        }
         if !self.path.exists() {
             return Ok(vec![]);
         }
@@ -462,7 +454,14 @@ impl DepStore {
 /// Detects if adding `new_edge` would create a cycle in the blocking dep graph.
 ///
 /// Only considers blocking edges (`Blocks`, `DependsOn`).
-fn detect_cycle_with_new_edge(existing: &[DepEdge], new_edge: &DepEdge) -> Result<(), DepError> {
+///
+/// # Errors
+///
+/// Returns `DepError::CycleDetected` when the new edge closes a blocking cycle.
+pub fn detect_cycle_with_new_edge(
+    existing: &[DepEdge],
+    new_edge: &DepEdge,
+) -> Result<(), DepError> {
     // Build adjacency for the directed blocking graph.
     // Blocks: from -> to (from must come before to)
     // DependsOn: to -> from (to must come before from)
