@@ -3,12 +3,12 @@
 Orbs is a standalone GPUI planning window. You can open it without Dockyard.
 To try the local macOS bundle with isolated sample data, run
 `open -n dist/Orbs.app --args --sample` from this directory after packaging.
-Double-clicking the bundle starts live mode and expects a compatible supervisor.
+Double-clicking the bundle starts live mode and launches the bundled Orbs server on demand.
 
 ## Local layout
 
-Keep `orbs`, `orbs-client`, `orbs-ui` and `orbs-app` as sibling checkouts.
-The first three are Rust libraries. This repository owns the executable.
+Keep `orbs`, `orbs-client`, `orbs-ui`, `orbs-server` and `orbs-app` as sibling checkouts.
+The first three are Rust libraries. This repository owns the desktop executable.
 Use the pinned Rust toolchain and a macOS development environment with Xcode
 and Metal support. The dependency on GPUI enables runtime shaders.
 
@@ -17,8 +17,8 @@ and Metal support. The dependency on GPUI enables runtime shaders.
 | Invocation | Data source |
 | --- | --- |
 | `orbs-app --sample` | Isolated, in-memory board. Edits disappear on exit. |
-| `orbs-app` | An already running local supervisor at `~/.orboros/supervisor.sock`. |
-| `orbs-app --socket PATH` | An explicit Unix socket for a different supervisor. |
+| `orbs-app` | The local Orbs server at `~/.orbs/server.sock`, started on demand. |
+| `orbs-app --socket PATH` | An explicit Unix socket for an already running compatible service. |
 
 For a first walkthrough, use sample mode. The default and Desktop spaces
 each have an active sprint. Select Sprint 08 and open an issue.
@@ -26,10 +26,9 @@ Choose Sprint 09, review the confirmation, then move the issue. Switch to
 Sprint 09 to see it there. The sample and live clients never fall back to
 each other.
 
-Live mode requires the Orboros supervisor with `read_board_v1` support.
-Run the supervisor separately with at least one registered shared-state
-store to create work. The window never starts a daemon or listens on a
-network port. Changes in live mode are real writes to the supervisor.
+For an unbundled launch, install `orbs-server` beside `orbs-app` or on
+`PATH`. Explicit sockets and sample mode never launch a server. Live
+changes persist in the service. Creating issues requires an attached store.
 
 ## Planning workflow
 
@@ -85,8 +84,9 @@ everything in memory and never opens the local socket.
 
 ## Local macOS bundle
 
-After a release executable exists, run
-`sh macos/bundle.sh target/release/orbs-app` from this checkout to assemble
-`dist/Orbs.app`. The script accepts another output directory as its second
+Build both release executables. From this checkout, run
+`ORBS_SERVER_BINARY=../orbs-server/target/release/orbs-server sh macos/bundle.sh target/release/orbs-app`
+to assemble `dist/Orbs.app`. Omit the environment variable if both binaries
+are in the same directory. The script accepts another output directory as its second
 argument and refuses to replace an existing bundle. It uses local ad hoc
 signing. Distribution signing, notarization and installation are separate.

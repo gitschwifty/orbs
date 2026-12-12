@@ -2,7 +2,6 @@
 mod preferences;
 mod sample;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
@@ -15,7 +14,7 @@ use orbs_ui::BoardView;
 actions!(orbs_app, [Quit]);
 
 enum Source {
-    Local(PathBuf),
+    Local(LocalClient),
     Sample,
 }
 
@@ -23,15 +22,13 @@ fn source() -> Result<Source, &'static str> {
     const USAGE: &str = "Usage: orbs-app [--sample | --socket PATH]";
     let mut args = std::env::args_os().skip(1);
     let choice = match args.next() {
-        None => Source::Local(
-            dirs::home_dir()
-                .ok_or("Cannot locate home directory. Use --socket PATH.")?
-                .join(".orboros/supervisor.sock"),
-        ),
+        None => Source::Local(LocalClient::managed(
+            &dirs::home_dir().ok_or("Cannot locate home directory. Use --socket PATH.")?,
+        )),
         Some(arg) if arg == "--sample" => Source::Sample,
         Some(arg) if arg == "--socket" => {
             let path = args.next().filter(|s| !s.is_empty()).ok_or(USAGE)?;
-            Source::Local(path.into())
+            Source::Local(LocalClient::new(path.into()))
         }
         Some(arg) if arg == "--help" || arg == "-h" => {
             println!("{USAGE}");
@@ -48,15 +45,14 @@ fn source() -> Result<Source, &'static str> {
 fn main() {
     let mut preferences = None;
     let (client, label): (Arc<dyn BoardClient>, _) = match source() {
-        Ok(Source::Local(path)) => {
+        Ok(Source::Local(mut local)) => {
             use std::hash::{DefaultHasher, Hash, Hasher};
             let mut hasher = DefaultHasher::new();
-            std::path::absolute(&path)
-                .unwrap_or_else(|_| path.clone())
+            std::path::absolute(local.socket())
+                .unwrap_or_else(|_| local.socket().to_owned())
                 .hash(&mut hasher);
             let bucket = format!("orbs-app/{:016x}", hasher.finish());
             preferences = dirs::config_dir().map(|dir| preferences::Preferences(dir.join(&bucket)));
-            let mut local = LocalClient::new(path);
             if let Some(cache) = dirs::cache_dir() {
                 local = local.with_cache(cache.join(&bucket));
             }
