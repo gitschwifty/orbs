@@ -7,8 +7,15 @@ on:
 
 jobs:
   test:
-    name: Test
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.os }})
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            packages: ""
+          - os: macos-latest
+            packages: "--workspace"
+    runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout
@@ -26,7 +33,14 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked ${{ matrix.packages }} --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --locked ${{ matrix.packages }}
+
+      - name: Verify desktop bundle
+        if: runner.os == 'macOS'
+        run: |
+          cargo build --locked -p orbs-app -p orbs-server
+          sh crates/orbs-app/macos/bundle.sh target/debug/orbs-app
+          codesign --verify --deep --strict dist/Orbs.app

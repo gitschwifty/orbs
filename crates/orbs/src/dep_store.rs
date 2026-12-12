@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -52,7 +53,18 @@ impl From<std::io::Error> for DepError {
 /// keeping the latest version.
 /// Pluggable authoritative write path for a [`DepStore`].
 pub trait DepWriteSink: Send + Sync {
+    /// Returns the current snapshot revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the sink cannot read the revision.
     fn snapshot_revision(&self) -> std::io::Result<u64>;
+
+    /// Writes an edge and returns the resulting revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the sink rejects or cannot persist the write.
     fn write_edge(&self, edge: &DepEdge, base_revision: Option<u64>) -> std::io::Result<u64>;
 }
 
@@ -72,6 +84,7 @@ impl DepStore {
     }
 
     /// Uses an authoritative writer while retaining this path for reads.
+    #[must_use]
     pub fn with_write_sink(mut self, write_sink: Arc<dyn DepWriteSink>) -> Self {
         self.write_sink = Some(write_sink);
         self
@@ -96,7 +109,6 @@ impl DepStore {
             write_sink.write_edge(edge, base_revision)?;
             return Ok(());
         }
-        use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

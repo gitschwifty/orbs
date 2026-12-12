@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,7 +17,18 @@ use crate::task::TaskStatus;
 /// shared state authority installs this sink so every legacy `append`/`update`
 /// call becomes a serialized authority operation instead of a direct write.
 pub trait OrbWriteSink: Send + Sync {
+    /// Returns the current snapshot revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the sink cannot read the revision.
     fn snapshot_revision(&self) -> std::io::Result<u64>;
+
+    /// Writes an orb and returns the resulting revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if the sink rejects or cannot persist the write.
     fn write_orb(&self, orb: &Orb, base_revision: Option<u64>) -> std::io::Result<u64>;
 }
 
@@ -36,6 +48,7 @@ impl OrbStore {
     }
 
     /// Uses an authoritative writer while retaining this path for reads.
+    #[must_use]
     pub fn with_write_sink(mut self, write_sink: Arc<dyn OrbWriteSink>) -> Self {
         self.write_sink = Some(write_sink);
         self
@@ -57,7 +70,6 @@ impl OrbStore {
             orb.snapshot.advance(revision);
             return Ok(());
         }
-        use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

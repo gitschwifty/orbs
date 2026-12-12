@@ -213,6 +213,7 @@ impl PlanningBoard {
     }
 
     /// Read-only view. Historical memberships stay with their original sprint.
+    #[must_use]
     pub fn for_space(&self, space: &str) -> Self {
         let mut view = self.clone();
         view.spaces.retain(|s| s == space);
@@ -274,7 +275,7 @@ impl PlanningBoard {
             .min_by_key(|s| (s.start.is_none(), s.start))
     }
 
-    /// Direct root eligibility. Use eligible_ids when parent links are available.
+    /// Direct root eligibility. Use `eligible_ids` when parent links are available.
     pub fn execution_allowed(&self, store: &str, orb_id: &OrbId) -> bool {
         self.eligible_ids(store, [(orb_id.clone(), None)])
             .contains(orb_id)
@@ -368,6 +369,10 @@ impl PlanningBoard {
     /// # Errors
     /// Rejects invalid data, unknown sprints and illegal transitions without
     /// modifying the board.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Keep each planning change and its validation together in one exhaustive match"
+    )]
     pub fn apply(
         &mut self,
         change: PlanningChange,

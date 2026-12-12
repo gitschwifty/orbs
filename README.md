@@ -1,4 +1,37 @@
-# orbs - durable work item library
+# Orbs
+
+Orbs is a local issue tracker and sprint planner. This repository contains
+six Rust crates sharing one Cargo workspace, lockfile and build directory.
+
+| Crate | Purpose |
+| --- | --- |
+| [orbs](crates/orbs) | Domain models, planning rules and JSONL storage |
+| [orbs-cli](crates/orbs-cli) | Direct file-based CLI for repository-local work |
+| [orbs-client](crates/orbs-client) | Shared protocol, Unix socket client and offline snapshots |
+| [orbs-server](crates/orbs-server) | Local issue and sprint service with SQLite journals |
+| [orbs-ui](crates/orbs-ui) | Reusable GPUI board |
+| [orbs-app](crates/orbs-app) | Standalone macOS desktop application |
+
+## Development
+
+Run commands from the repository root. The default members cover the
+library, CLI, client and server. The full workspace includes the native
+desktop crates and requires a suitable development environment.
+
+```sh
+cargo test --locked
+cargo test --locked --workspace
+cargo build --locked -p orbs-app -p orbs-server
+cargo run --locked -p orbs-app -- --sample
+```
+
+See the [desktop guide](crates/orbs-app/README.md) for macOS packaging.
+A normal desktop launch starts the bundled service on demand. The sample
+board runs entirely in memory. See the [server guide](crates/orbs-server/README.md)
+for shared storage and the [client guide](crates/orbs-client/README.md) for
+integration. Orboros lives in its own repository and consumes these crates.
+
+## Core library
 
 `orbs` is a standalone Rust library for modeling, storing, and querying
 durable work items.
@@ -64,7 +97,7 @@ uses `.orbs/` in the current directory; pass `--state-dir <dir>` or set
 
 ```bash
 cargo run -p orbs-cli -- init
-cargo install --path cli
+cargo install --locked --path crates/orbs-cli
 ```
 
 ```bash

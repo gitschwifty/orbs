@@ -1,19 +1,32 @@
-[package]
-name = "orbs"
-version = "0.1.0"
+[workspace]
+members = [
+    "crates/orbs",
+    "crates/orbs-cli",
+    "crates/orbs-client",
+    "crates/orbs-server",
+    "crates/orbs-ui",
+    "crates/orbs-app",
+]
+default-members = ["crates/orbs", "crates/orbs-cli", "crates/orbs-client", "crates/orbs-server"]
+resolver = "2"
+
+[workspace.package]
 edition = "2021"
 rust-version = "1.96"
 
-[workspace]
-members = ["cli"]
-resolver = "2"
-
-[dependencies]
+[workspace.dependencies]
+orbs = { path = "crates/orbs" }
+orbs-client = { path = "crates/orbs-client" }
+orbs-ui = { path = "crates/orbs-ui" }
+gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-chrono = { version = "0.4", features = ["serde"] }
-uuid = { version = "1", features = ["v4", "serde"] }
-thiserror = "2"
-
-[dev-dependencies]
+uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
+thiserror = "2"
+anyhow = "1"
+dirs = "6"
+
+[profile.dev]
+debug = 0
