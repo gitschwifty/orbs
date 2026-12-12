@@ -1,0 +1,15 @@
+[package]
+name = "orbs-ui"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+publish = false
+
+[dependencies]
+chrono = "0.4"
+orbs-client = { path = "../orbs-client" }
+gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.dev]
+debug = 0
