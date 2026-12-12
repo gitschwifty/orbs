@@ -11,6 +11,7 @@ pub mod orb;
 pub mod orb_store;
 pub mod pipeline;
 pub mod planning;
+pub mod reset;
 pub mod review;
 pub mod session;
 pub mod session_store;
